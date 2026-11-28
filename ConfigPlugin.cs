@@ -116,6 +116,11 @@ namespace POGMods.Config
     public abstract class ConfigEntry
     {
         public string Label { get; protected set; }
+        private string _infoText;
+        private RectTransform _infoHitRt;
+        private RectTransform _infoPopupRt;
+        private Image _infoIconImg;
+
         protected ConfigEntry(string label) { Label = label; }
 
         public virtual void Draw(float x, float y, float width, GUIStyle labelStyle) { }
@@ -125,9 +130,93 @@ namespace POGMods.Config
         // Called right after BuildRowInto; the default keeps the height the row was placed with.
         internal virtual float MeasureHeight(float width, float placedHeight) => placedHeight;
 
+        public T Info<T>(string text) where T : ConfigEntry
+        {
+            _infoText = text;
+            return (T)this;
+        }
+
+        public ConfigEntry Info(string text)
+        {
+            _infoText = text;
+            return this;
+        }
+
+        protected bool HasInfo => !string.IsNullOrEmpty(_infoText);
+
+        internal void BuildInfoBadge(GameObject row, TMP_FontAsset font)
+        {
+            if (string.IsNullOrEmpty(_infoText)) return;
+
+            var rowRt = row.GetComponent<RectTransform>();
+            float labelColumnWidth = rowRt != null ? rowRt.rect.width * 0.32f : 180f;
+
+            var hitGo = UI.Make("InfoHit", row.transform);
+            _infoHitRt = UI.Rt(hitGo);
+            _infoHitRt.anchorMin = _infoHitRt.anchorMax = new Vector2(0f, 0.5f);
+            _infoHitRt.pivot = new Vector2(0f, 0.5f);
+            _infoHitRt.sizeDelta = new Vector2(16f, 16f);
+            _infoHitRt.anchoredPosition = new Vector2(Mathf.Clamp(labelColumnWidth - 8f, 8f, rowRt != null ? rowRt.rect.width * 0.5f : 220f), 0f);
+
+            var iconBg = UI.Make("InfoBackground", hitGo.transform);
+            UI.Stretch(UI.Rt(iconBg), 1f, 1f, 1f, 1f);
+            var iconFrame = UI.AddImage(iconBg, new Color(0.08f, 0.10f, 0.13f, 0.96f));
+            iconFrame.raycastTarget = false;
+            iconFrame.type = Image.Type.Sliced;
+
+            var iconBorder = UI.Make("InfoBorder", iconBg.transform);
+            var iconBorderRt = UI.Rt(iconBorder);
+            UI.Stretch(iconBorderRt, 1f, 1f, 1f, 1f);
+            var borderImg = UI.AddImage(iconBorder, new Color(0.82f, 0.68f, 0.18f, 0.92f), false);
+            borderImg.raycastTarget = false;
+            borderImg.type = Image.Type.Sliced;
+
+            _infoIconImg = iconFrame;
+
+            var glyphGo = UI.Make("InfoGlyph", iconBg.transform);
+            var glyphRt = UI.Rt(glyphGo);
+            glyphRt.anchorMin = glyphRt.anchorMax = new Vector2(0.5f, 0.5f);
+            glyphRt.pivot = new Vector2(0.5f, 0.5f);
+            glyphRt.sizeDelta = new Vector2(7.5f, 7.5f);
+            glyphRt.anchoredPosition = Vector2.zero;
+            var glyph = UI.AddText(glyphGo, "i", font, 8, new Color(0.98f, 0.98f, 0.99f, 0.95f), TextAlignmentOptions.Center);
+            glyph.fontStyle = FontStyles.Normal;
+            glyph.raycastTarget = false;
+
+            var panel = UI.Make("InfoPanel", row.transform);
+            _infoPopupRt = UI.Rt(panel);
+            _infoPopupRt.anchorMin = new Vector2(0f, 1f);
+            _infoPopupRt.anchorMax = new Vector2(0f, 1f);
+            _infoPopupRt.pivot = new Vector2(0f, 1f);
+            _infoPopupRt.sizeDelta = new Vector2(220f, 34f);
+            _infoPopupRt.anchoredPosition = new Vector2(_infoHitRt.anchoredPosition.x + 18f, -8f);
+            _infoPopupRt.gameObject.SetActive(false);
+            var panelBg = UI.AddImage(panel, new Color(0.10f, 0.10f, 0.14f, 0.96f));
+            panelBg.raycastTarget = false;
+
+            var textGo = UI.Make("InfoText", panel.transform);
+            UI.Stretch(UI.Rt(textGo), 8f, 8f, 4f, 4f);
+            var text = UI.AddText(textGo, _infoText, font, 11, new Color(0.90f, 0.90f, 0.92f), TextAlignmentOptions.TopLeft);
+            text.enableWordWrapping = true;
+            text.overflowMode = TextOverflowModes.Overflow;
+            text.raycastTarget = false;
+
+            float preferredH = text.GetPreferredValues(_infoText, 200f, 0f).y + 12f;
+            _infoPopupRt.sizeDelta = new Vector2(220f, Mathf.Max(34f, preferredH));
+        }
+
+        internal virtual void OnUpdate()
+        {
+            if (_infoHitRt == null || _infoPopupRt == null) return;
+            Vector2 mp = Input.mousePosition;
+            bool hover = ConfigBehaviour.HitTest(_infoHitRt, mp) || ConfigBehaviour.HitTest(_infoPopupRt, mp);
+            _infoPopupRt.gameObject.SetActive(hover);
+            if (_infoIconImg != null)
+                _infoIconImg.color = hover ? new Color(0.82f, 0.78f, 0.52f, 1f) : new Color(0.72f, 0.70f, 0.46f, 0.5f);
+        }
+
         internal abstract void BuildRowInto(GameObject row, TMP_FontAsset font);
         internal virtual void BuildRow(Transform parent, TMP_FontAsset font) { }
-        internal virtual void OnUpdate() { }
         internal virtual void BindPrefs(MelonPreferences_Category cat) { }
 
         // Ends an interaction still in progress (typing a value, listening for a key).
@@ -296,6 +385,7 @@ namespace POGMods.Config
 
         internal override void OnUpdate()
         {
+            base.OnUpdate();
             if (_toggle == null) return;
             bool ext = _get();
             if (_toggle.isOn == ext) return;
@@ -609,6 +699,7 @@ namespace POGMods.Config
 
         internal override void OnUpdate()
         {
+            base.OnUpdate();
             if (_slider == null) return;
 
             if (_editingInput)
@@ -745,6 +836,7 @@ namespace POGMods.Config
 
         internal override void OnUpdate()
         {
+            base.OnUpdate();
             if (_slider == null || _options.Length == 0) return;
             int ext = Mathf.Clamp(_get(), 0, _options.Length - 1);
             if (ext != _lastIndex)
@@ -947,6 +1039,7 @@ namespace POGMods.Config
 
         internal override void OnUpdate()
         {
+            base.OnUpdate();
             if (_listeningSlot < 0)
             {
                 for (int i = 0; i < _slotCount; i++)
@@ -3165,6 +3258,7 @@ namespace POGMods.Config
                     var row = UI.Make("R_" + (entry.Label ?? "?"), _scrollContent);
                     UI.PlaceFromTop(UI.Rt(row), y, h);
                     entry.BuildRowInto(row, _font);
+                    entry.BuildInfoBadge(row, _font);
                     float width = _scrollContentRt != null && _scrollContentRt.rect.width > 1f
                         ? _scrollContentRt.rect.width : PANEL_W - SIDEBAR_W - 80f;
                     float measured = entry.MeasureHeight(width, h);
