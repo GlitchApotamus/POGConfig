@@ -85,8 +85,8 @@ namespace POGMods.Config
             float padL = 0, float padR = 0)
         {
             rt.anchorMin = new Vector2(0, 1); rt.anchorMax = new Vector2(1, 1);
-            rt.pivot     = new Vector2(0.5f, 1f);
-            rt.offsetMin = new Vector2(padL,  -(yTop + height));
+            rt.pivot = new Vector2(0.5f, 1f);
+            rt.offsetMin = new Vector2(padL, -(yTop + height));
             rt.offsetMax = new Vector2(-padR, -yTop);
         }
 
@@ -886,7 +886,7 @@ namespace POGMods.Config
         private const KeyCode UnknownKey = (KeyCode)(-1);
         private readonly KeyCode[] _lastShown = new KeyCode[MaxSlots];
 
-        private static readonly Color NormalBg    = new Color(0.18f, 0.18f, 0.2f);
+        private static readonly Color NormalBg = new Color(0.18f, 0.18f, 0.2f);
         private static readonly Color ListeningBg = new Color(0.30f, 0.24f, 0.08f);
 
         // ── Legacy single-slot API (binary-compatible with 1.0.x mods) ──
@@ -1670,14 +1670,16 @@ namespace POGMods.Config
 
     public class PogConfigMelon : MelonMod
     {
-        public const string VERSION = "1.1.1";
+        public const string VERSION = "1.1.2";
 
         public override void OnInitializeMelon()
         {
             try { HarmonyInstance.PatchAll(); }
             catch (Exception ex) { MelonLogger.Warning($"[POGConfig] Harmony patch failed: {ex.Message}"); }
 
-            ClassInjector.RegisterTypeInIl2Cpp<ConfigBehaviour>();
+            // Keep the native bridge injected, but do not register the large managed UI
+            // driver in Il2Cpp. That type is a normal Unity MonoBehaviour and its
+            // AddComponent<T>() helper will crash if registered as an injected native type.
             try
             {
                 ClassInjector.RegisterTypeInIl2Cpp<PogConfigState>();
@@ -1685,16 +1687,32 @@ namespace POGMods.Config
             }
             catch (Exception ex)
             {
-                MelonLogger.Warning($"[POGConfig] Native state type registration failed, " +
+                MelonLogger.Warning($"[POGConfig] Native state registration failed, " +
                                     $"using overlay fallback: {ex.Message}");
             }
 
             Theme.Load();
 
+            try
+            {
+                ClassInjector.RegisterTypeInIl2Cpp<ConfigHost>();
+            }
+            catch (Exception ex)
+            {
+                MelonLogger.Warning($"[POGConfig] ConfigHost registration failed: {ex.Message}");
+            }
+
             var runner = new GameObject("POGConfigRunner");
             UnityEngine.Object.DontDestroyOnLoad(runner);
             runner.hideFlags = HideFlags.HideAndDontSave;
-            runner.AddComponent<ConfigBehaviour>();
+            try
+            {
+                runner.AddComponent<ConfigHost>();
+            }
+            catch (Exception ex)
+            {
+                MelonLogger.Warning($"[POGConfig] ConfigHost attachment failed: {ex.Message}");
+            }
             MelonLogger.Msg($"POG Config {VERSION} loaded.");
         }
 
@@ -1702,14 +1720,55 @@ namespace POGMods.Config
         public override void OnApplicationQuit() => Prefs.Flush();
     }
 
-    // ── ConfigBehaviour ───────────────────────────────────────────────────────
+    // Tiny Unity host used to keep the native/injected bridge small. The large UI
+    // driver is instantiated manually so we do not trigger the IL2CPP AddComponent<T>
+    // generic setup path that crashes on some loader/game combinations.
+    public class ConfigHost : MonoBehaviour
+    {
+        private ConfigPanelDriver _driver;
 
+        private void Awake()
+        {
+            _driver = new ConfigPanelDriver();
+            _driver.InternalAwake();
+        }
+
+        private void Start() => _driver?.InternalStart();
+
+        private void Update() => _driver?.Tick();
+    }
+
+    // ── Tiny injected host; real logic lives in a managed-only driver ────────
+    // Il2CppInterop exhausts generated signatures when a huge injected MonoBehaviour
+    // contains many nested UI callbacks and custom data. The injected host remains small
+    // and only bridges the native menu state; the actual panel logic is in a non-injected
+    // component and therefore does not contribute to the class signature budget.
     public class ConfigBehaviour : MonoBehaviour
     {
-        public ConfigBehaviour(IntPtr ptr) : base(ptr) { }
+        public ConfigBehaviour() { }
+
+        internal static bool StateTypeRegistered { get => ConfigPanelDriver.StateTypeRegistered; set => ConfigPanelDriver.StateTypeRegistered = value; }
+        internal static int LastCloseFrame { get => ConfigPanelDriver.LastCloseFrame; set => ConfigPanelDriver.LastCloseFrame = value; }
+        internal static bool SearchEditing => ConfigPanelDriver.SearchEditing;
+        internal static ChoicePopup Popup => ConfigPanelDriver.Popup;
+        internal static bool VanillaListening => ConfigPanelDriver.VanillaListening;
+        internal static bool EscConsumed => ConfigPanelDriver.EscConsumed;
+
+        internal static void RequestClose() => ConfigPanelDriver.RequestClose();
+        internal static void ConsumeEsc() => ConfigPanelDriver.ConsumeEsc();
+        internal static void OnStateShowElements(bool show) => ConfigPanelDriver.OnStateShowElements(show);
+        internal static void OnGameCancel() => ConfigPanelDriver.OnGameCancel();
+        internal static bool HitTest(RectTransform rt, Vector2 screenPoint) => ConfigPanelDriver.HitTest(rt, screenPoint);
+    }
+
+    public class ConfigPanelDriver : MonoBehaviour
+    {
+        public ConfigPanelDriver() { }
+
+        internal static ConfigPanelDriver Instance { get; private set; }
 
         internal static void RequestClose() => _instance?.DoClose();
-        private static ConfigBehaviour _instance;
+        private static ConfigPanelDriver _instance;
 
         // Frame on which the panel was last closed — lets the TogglePauseMenu patch
         // swallow the same Esc press that closed the panel (see PatchTogglePauseMenu).
@@ -1719,7 +1778,7 @@ namespace POGMods.Config
         // PogConfigState type registers; if registration failed we fall back to the
         // plain overlay show/hide with no state transition.
         internal static bool StateTypeRegistered;
-        private PogConfigState  _cfgState;
+        private PogConfigState _cfgState;
         private NetworkMenuState _prevState;   // state to return to on close
         private bool _usingNativeState;        // true while open via SetState
         private bool _nativeInitTried, _nativeOk;
@@ -1754,16 +1813,16 @@ namespace POGMods.Config
         }
 
         // Canvas units; Theme.Scale scales the whole canvas on top of these.
-        private const float PANEL_W    = 1040f;
-        private const float PANEL_H    = 650f;
-        private const float TOP_H      = 68f;
-        private const float BOT_H      = 24f;
-        private const float SB_W       = 8f;
-        private const float SIDEBAR_W  = 220f;
-        private const float SIDEBAR_PAD= 8f;
-        private const float SEARCH_H   = 32f;
-        private const float MOD_HDR_H  = 56f; // mod info header in content area: its smallest height
-        private const float SIDE_TOP   = TOP_H + 4f; // sidebar and separator start below the title bar
+        private const float PANEL_W = 1040f;
+        private const float PANEL_H = 650f;
+        private const float TOP_H = 68f;
+        private const float BOT_H = 24f;
+        private const float SB_W = 8f;
+        private const float SIDEBAR_W = 220f;
+        private const float SIDEBAR_PAD = 8f;
+        private const float SEARCH_H = 32f;
+        private const float MOD_HDR_H = 56f; // mod info header in content area: its smallest height
+        private const float SIDE_TOP = TOP_H + 4f; // sidebar and separator start below the title bar
         private const float SIDEBAR_LIST_H = PANEL_H - SIDE_TOP - BOT_H - SEARCH_H - SIDEBAR_PAD;
         // The mod header grows with a wrapped description, and the rows' viewport shrinks with it.
         private float _modHdrH = MOD_HDR_H;
@@ -1777,39 +1836,39 @@ namespace POGMods.Config
         private RectTransform _modsBtnRt;
         private TMP_Text _modsBtnText;
         private RectTransform _doneBtnRt;
-        private GameObject    _overlay;
-        private Image         _modsBtnImg;
+        private GameObject _overlay;
+        private Image _modsBtnImg;
 
         // ── Injected NetworkMenuButton clones (main menu + pause menu) ────────
         private GameObject _mainMenuModsBtn;
         private GameObject _pauseModsBtn;
 
         // ── Content area (right) ─────────────────────────────────────────────
-        private Transform     _scrollContent;
+        private Transform _scrollContent;
         private RectTransform _scrollContentRt;
         private RectTransform _scrollTrackRt;
         private RectTransform _scrollThumbRt;
-        private GameObject    _scrollbarGo;
+        private GameObject _scrollbarGo;
         private RectTransform _contentVpRt;   // RectMask2D viewport around _scrollContent
         private RectTransform _sidebarVpRt;   // RectMask2D viewport around _sidebarList
 
         private float _totalContentH;
         private float _scrollOffset;
-        private bool  _uiReady, _contentBuilt;
+        private bool _uiReady, _contentBuilt;
         private int _builtRegistryVersion = -1;
         private TMP_FontAsset _font;
 
         // ── Sidebar / mod selection / search ─────────────────────────────────
-        private Transform     _sidebarList;
+        private Transform _sidebarList;
         private RectTransform _sidebarListRt;
         private RectTransform _sidebarTrackRt;
         private RectTransform _sidebarThumbRt;
-        private GameObject    _sidebarScrollbarGo;
+        private GameObject _sidebarScrollbarGo;
         private float _sidebarTotalH;
         private float _sidebarOffset;
 
         private RectTransform _searchBgRt;
-        private Image         _searchBgImg;
+        private Image _searchBgImg;
         private TextMeshProUGUI _searchText;
         private string _searchQuery = "";
         private bool _editingSearch;
@@ -1826,22 +1885,23 @@ namespace POGMods.Config
         // ── Vanilla tab interactive state ─────────────────────────────────────
         private class VanillaRowUI
         {
-            public VanillaBinds.Row Data;
             public readonly TextMeshProUGUI[] Texts = new TextMeshProUGUI[3];
             public readonly Image[] Bgs = new Image[3];
             public readonly GameObject[] Clears = new GameObject[3];
         }
+        private readonly List<VanillaBinds.Row> _vanillaRowData = new();
         private readonly List<VanillaRowUI> _vanillaRows = new();
         private VanillaRowUI _vListenRow;
+        private int _vListenRowIndex = -1;
         private int _vListenSlot = -1;
         private int _vListenFrame;
         private static readonly Color VNormalBg = new Color(0.14f, 0.15f, 0.19f);
         private static readonly Color VListenBg = new Color(0.10f, 0.20f, 0.32f);
 
         // ── Thumb drag state ─────────────────────────────────────────────────
-        private bool  _scrollDragging;
+        private bool _scrollDragging;
         private float _scrollDragGrab;   // mouseY - thumbTopY at drag start
-        private bool  _sidebarDragging;
+        private bool _sidebarDragging;
         private float _sidebarDragGrab;
 
         // EventSystem selection saved when panel opens, restored on close —
@@ -1849,8 +1909,13 @@ namespace POGMods.Config
         // can't trigger START/SETTINGS/etc. through Button.OnSubmit.
         private GameObject _savedSelected;
 
-        void Awake() { _instance = this; }
-        void Start()  { BuildStaticUI(); }
+        internal void InternalAwake()
+        {
+            Instance = this;
+            _instance = this;
+        }
+
+        internal void InternalStart() => BuildStaticUI();
 
         // ── HitTest ───────────────────────────────────────────────────────────
 
@@ -1866,7 +1931,7 @@ namespace POGMods.Config
                 try
                 {
                     var c = GetCorners(rt);
-                    float cx = screenPoint.x - Screen.width  * 0.5f;
+                    float cx = screenPoint.x - Screen.width * 0.5f;
                     float cy = screenPoint.y - Screen.height * 0.5f;
                     return cx >= c[0].x && cx <= c[2].x && cy >= c[0].y && cy <= c[2].y;
                 }
@@ -1876,7 +1941,7 @@ namespace POGMods.Config
 
         // ── Update ────────────────────────────────────────────────────────────
 
-        void Update()
+        internal void Tick()
         {
             if (!_uiReady) BuildStaticUI();
             try
@@ -1885,7 +1950,7 @@ namespace POGMods.Config
                 var nm = NetworkMenu.Instance;
                 var curState = (nm != null) ? nm.CurrentState : null;
                 string state = (curState != null) ? curState.GetIl2CppType().Name : "";
-                _isPause    = state == "NetworkMenuPauseState";
+                _isPause = state == "NetworkMenuPauseState";
                 _isMainMenu = state == "NetworkMenuMainState";
                 bool isOurState = _usingNativeState && _cfgState != null && curState != null
                                   && curState.Pointer == _cfgState.Pointer;
@@ -2044,10 +2109,10 @@ namespace POGMods.Config
         private void UpdateScrollThumb(float maxScroll)
         {
             if (_scrollThumbRt == null || _totalContentH <= 0) return;
-            float ratio   = maxScroll > 0 ? _scrollOffset / maxScroll : 0f;
-            float thumbH  = Mathf.Max(30f, ViewportH * ViewportH / _totalContentH);
-            float thumbY  = -ratio * (ViewportH - thumbH);
-            _scrollThumbRt.sizeDelta        = new Vector2(0, thumbH);
+            float ratio = maxScroll > 0 ? _scrollOffset / maxScroll : 0f;
+            float thumbH = Mathf.Max(30f, ViewportH * ViewportH / _totalContentH);
+            float thumbY = -ratio * (ViewportH - thumbH);
+            _scrollThumbRt.sizeDelta = new Vector2(0, thumbH);
             _scrollThumbRt.anchoredPosition = new Vector2(0, thumbY);
         }
 
@@ -2184,14 +2249,14 @@ namespace POGMods.Config
             var tc = GetCorners(_scrollTrackRt);
             float trackTop = tc[1].y;
             float trackBot = tc[0].y;
-            float trackH   = trackTop - trackBot;
-            float thumbH   = ScreenPointHeight(_scrollThumbRt);
-            float usable   = trackH - thumbH;
+            float trackH = trackTop - trackBot;
+            float thumbH = ScreenPointHeight(_scrollThumbRt);
+            float usable = trackH - thumbH;
             if (usable <= 0) return;
             float desiredThumbTop = mp.y + thumbH * 0.5f; // centre on click
             float dropDown = trackTop - desiredThumbTop;
-            float ratio    = Mathf.Clamp01(dropDown / usable);
-            _scrollOffset  = ratio * maxScroll;
+            float ratio = Mathf.Clamp01(dropDown / usable);
+            _scrollOffset = ratio * maxScroll;
             ApplyScroll(maxScroll);
         }
 
@@ -2203,13 +2268,13 @@ namespace POGMods.Config
             var tc = GetCorners(_sidebarTrackRt);
             float trackTop = tc[1].y;
             float trackBot = tc[0].y;
-            float trackH   = trackTop - trackBot;
-            float thumbH   = ScreenPointHeight(_sidebarThumbRt);
-            float usable   = trackH - thumbH;
+            float trackH = trackTop - trackBot;
+            float thumbH = ScreenPointHeight(_sidebarThumbRt);
+            float usable = trackH - thumbH;
             if (usable <= 0) return;
             float desiredThumbTop = mp.y + thumbH * 0.5f;
             float dropDown = trackTop - desiredThumbTop;
-            float ratio    = Mathf.Clamp01(dropDown / usable);
+            float ratio = Mathf.Clamp01(dropDown / usable);
             _sidebarOffset = ratio * maxScroll;
             ApplySidebarScroll(maxScroll);
         }
@@ -2236,14 +2301,14 @@ namespace POGMods.Config
             var tc = GetCorners(_scrollTrackRt);
             float trackTop = tc[1].y;
             float trackBot = tc[0].y;
-            float trackH   = trackTop - trackBot;
-            float thumbH   = ScreenPointHeight(_scrollThumbRt);
-            float usable   = trackH - thumbH;
+            float trackH = trackTop - trackBot;
+            float thumbH = ScreenPointHeight(_scrollThumbRt);
+            float usable = trackH - thumbH;
             if (usable <= 0) return;
             float desiredThumbTop = Input.mousePosition.y - _scrollDragGrab;
             float dropDown = trackTop - desiredThumbTop;
-            float ratio    = Mathf.Clamp01(dropDown / usable);
-            _scrollOffset  = ratio * maxScroll;
+            float ratio = Mathf.Clamp01(dropDown / usable);
+            _scrollOffset = ratio * maxScroll;
             ApplyScroll(maxScroll);
         }
 
@@ -2255,13 +2320,13 @@ namespace POGMods.Config
             var tc = GetCorners(_sidebarTrackRt);
             float trackTop = tc[1].y;
             float trackBot = tc[0].y;
-            float trackH   = trackTop - trackBot;
-            float thumbH   = ScreenPointHeight(_sidebarThumbRt);
-            float usable   = trackH - thumbH;
+            float trackH = trackTop - trackBot;
+            float thumbH = ScreenPointHeight(_sidebarThumbRt);
+            float usable = trackH - thumbH;
             if (usable <= 0) return;
             float desiredThumbTop = Input.mousePosition.y - _sidebarDragGrab;
             float dropDown = trackTop - desiredThumbTop;
-            float ratio    = Mathf.Clamp01(dropDown / usable);
+            float ratio = Mathf.Clamp01(dropDown / usable);
             _sidebarOffset = ratio * maxScroll;
             ApplySidebarScroll(maxScroll);
         }
@@ -2790,12 +2855,12 @@ namespace POGMods.Config
                 var canvasGo = new GameObject("POGCanvas");
                 UnityEngine.Object.DontDestroyOnLoad(canvasGo);
                 var canvas = canvasGo.AddComponent<Canvas>();
-                canvas.renderMode   = RenderMode.ScreenSpaceOverlay;
+                canvas.renderMode = RenderMode.ScreenSpaceOverlay;
                 canvas.sortingOrder = 9999;
                 var scaler = canvasGo.AddComponent<CanvasScaler>();
-                scaler.uiScaleMode         = CanvasScaler.ScaleMode.ScaleWithScreenSize;
+                scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
                 scaler.referenceResolution = Theme.ReferenceResolution;
-                scaler.matchWidthOrHeight  = 0.5f;
+                scaler.matchWidthOrHeight = 0.5f;
                 // One number grows the whole panel, text included: see Theme.
                 Theme.ScaleChanged += () => { if (scaler != null) scaler.referenceResolution = Theme.ReferenceResolution; };
                 canvasGo.AddComponent<GraphicRaycaster>();
@@ -2881,7 +2946,7 @@ namespace POGMods.Config
             var doneGo = UI.Make("DoneBtn", panelGo.transform);
             _doneBtnRt = UI.Rt(doneGo);
             _doneBtnRt.anchorMin = new Vector2(1, 1); _doneBtnRt.anchorMax = new Vector2(1, 1);
-            _doneBtnRt.pivot     = new Vector2(1, 1);
+            _doneBtnRt.pivot = new Vector2(1, 1);
             _doneBtnRt.sizeDelta = new Vector2(120, 36);
             _doneBtnRt.anchoredPosition = new Vector2(-20, -16);
             UI.AddImage(doneGo, new Color(0.85f, 0.65f, 0.1f));
@@ -3057,7 +3122,7 @@ namespace POGMods.Config
             _scrollTrackRt = UI.Rt(_scrollbarGo);
             _scrollTrackRt.anchorMin = new Vector2(1, 0);
             _scrollTrackRt.anchorMax = new Vector2(1, 1);
-            _scrollTrackRt.pivot     = new Vector2(1, 0.5f);
+            _scrollTrackRt.pivot = new Vector2(1, 0.5f);
             _scrollTrackRt.offsetMin = new Vector2(-(SB_W + 8), BOT_H);
             _scrollTrackRt.offsetMax = new Vector2(-8, -(TOP_H + MOD_HDR_H));
             UI.AddImage(_scrollbarGo, new Color(0.12f, 0.12f, 0.14f));
@@ -3066,7 +3131,7 @@ namespace POGMods.Config
             _scrollThumbRt = UI.Rt(thumbGo);
             _scrollThumbRt.anchorMin = new Vector2(0, 1);
             _scrollThumbRt.anchorMax = new Vector2(1, 1);
-            _scrollThumbRt.pivot     = new Vector2(0.5f, 1f);
+            _scrollThumbRt.pivot = new Vector2(0.5f, 1f);
             _scrollThumbRt.offsetMin = new Vector2(2, 0);
             _scrollThumbRt.offsetMax = new Vector2(-2, 0);
             _scrollThumbRt.sizeDelta = new Vector2(-4, 40);
@@ -3120,7 +3185,7 @@ namespace POGMods.Config
 
             var mods = POGConfig.GetAllRecords();
             const float ITEM_H = 36f;
-            const float GAP    = 2f;
+            const float GAP = 2f;
             float y = 4f;
 
             // Vanilla is a pseudo-entry (index -1), always shown first and unaffected by
@@ -3160,7 +3225,7 @@ namespace POGMods.Config
             iRt.anchoredPosition = new Vector2(0, -y);
 
             bool isSel = idx == _selectedMod;
-            Color selBg   = vanilla ? new Color(0.45f, 0.68f, 0.95f, 0.18f) : new Color(1f, 0.82f, 0.3f, 0.18f);
+            Color selBg = vanilla ? new Color(0.45f, 0.68f, 0.95f, 0.18f) : new Color(1f, 0.82f, 0.3f, 0.18f);
             Color selText = vanilla ? new Color(0.65f, 0.82f, 1f) : new Color(1f, 0.85f, 0.4f);
             var bg = UI.AddImage(item, isSel ? selBg : new Color(0.12f, 0.12f, 0.14f, 0.7f));
             _sidebarItemBgs[idx] = bg;
@@ -3241,7 +3306,7 @@ namespace POGMods.Config
                 if (rec.Info != null)
                 {
                     if (!string.IsNullOrEmpty(rec.Info.Version)) meta += "v" + rec.Info.Version;
-                    if (!string.IsNullOrEmpty(rec.Info.Author))  meta += (meta.Length > 0 ? "  ·  " : "") + "by " + rec.Info.Author;
+                    if (!string.IsNullOrEmpty(rec.Info.Author)) meta += (meta.Length > 0 ? "  ·  " : "") + "by " + rec.Info.Author;
                 }
                 SetModHeader(rec.Name, meta, rec.Info?.Description);
             }
@@ -3284,7 +3349,7 @@ namespace POGMods.Config
             }
 
             _totalContentH = y + 4f;
-            _scrollOffset  = 0f;
+            _scrollOffset = 0f;
             if (_scrollContentRt != null)
             {
                 _scrollContentRt.sizeDelta = new Vector2(0, _totalContentH);
@@ -3306,7 +3371,9 @@ namespace POGMods.Config
         private void RebuildVanillaContent()
         {
             _vanillaRows.Clear();
+            _vanillaRowData.Clear();
             _vListenRow = null;
+            _vListenRowIndex = -1;
             _vListenSlot = -1;
 
             SetModHeader("Vanilla Binds", "",
@@ -3351,7 +3418,13 @@ namespace POGMods.Config
                 {
                     var rowGo = UI.Make("R_" + row.Action, _scrollContent);
                     UI.PlaceFromTop(UI.Rt(rowGo), y, ROW_H);
-                    BuildVanillaRow(rowGo, row);
+
+                    var rowIndex = _vanillaRows.Count;
+                    _vanillaRowData.Add(row);
+                    BuildVanillaRow(rowGo, row.Action,
+                        row.Slots[0].Display, row.Slots[1].Display, row.Slots[2].Display,
+                        row.Slots[0].MapId, row.Slots[1].MapId, row.Slots[2].MapId,
+                        rowIndex);
                     y += ROW_H + 2f;
                 }
 
@@ -3380,21 +3453,26 @@ namespace POGMods.Config
             _scrollDragging = false;
         }
 
-        private void BuildVanillaRow(GameObject row, VanillaBinds.Row data)
+        private void BuildVanillaRow(GameObject row, string action,
+            string display0, string display1, string display2,
+            int map0, int map1, int map2, int rowIndex)
         {
-            var ui = new VanillaRowUI { Data = data };
+            var ui = new VanillaRowUI();
+            _vanillaRows.Add(ui);
 
             var lbl = UI.Make("Label", row.transform);
             UI.Rt(lbl).anchorMin = Vector2.zero;
             UI.Rt(lbl).anchorMax = new Vector2(0.40f, 1f);
             UI.Rt(lbl).offsetMin = UI.Rt(lbl).offsetMax = Vector2.zero;
-            var lTmp = UI.AddText(lbl, data.Action, _font, 14, new Color(0.82f, 0.86f, 0.92f));
+            var lTmp = UI.AddText(lbl, action, _font, 14, new Color(0.82f, 0.86f, 0.92f));
             lTmp.enableWordWrapping = false;
             lTmp.overflowMode = TextOverflowModes.Ellipsis;
 
             // Same 3-column grid as KeyEntry; blue tint marks these as vanilla rows.
             const float slotsStart = 0.40f, gap = 0.012f;
             float slotW = (1f - slotsStart - gap * 2) / 3f;
+            string[] displays = { display0, display1, display2 };
+            int[] mapIds = { map0, map1, map2 };
             for (int i = 0; i < 3; i++)
             {
                 int slotIdx = i; // capture
@@ -3412,11 +3490,11 @@ namespace POGMods.Config
                 var bindGo = UI.Make("Bind", slotGo.transform);
                 var bindRt = UI.Rt(bindGo);
                 UI.Stretch(bindRt, 0, 14, 0, 0);
-                Clicks.Register(bindRt, () => StartVanillaListen(ui, slotIdx));
+                Clicks.Register(bindRt, () => StartVanillaListen(rowIndex, slotIdx));
 
                 var txtGo = UI.Make("Text", slotGo.transform);
                 UI.Stretch(UI.Rt(txtGo), 4, 16, 0, 0);
-                var txt = UI.AddText(txtGo, data.Slots[i].Display, _font, 12,
+                var txt = UI.AddText(txtGo, displays[i], _font, 12,
                                      new Color(0.6f, 0.78f, 1f), TextAlignmentOptions.MidlineLeft);
                 txt.enableWordWrapping = false;
                 txt.overflowMode = TextOverflowModes.Ellipsis;
@@ -3429,18 +3507,19 @@ namespace POGMods.Config
                 clearRt.sizeDelta = new Vector2(14, 16);
                 clearRt.anchoredPosition = Vector2.zero;
                 UI.AddText(clearGo, "x", _font, 11, new Color(0.85f, 0.5f, 0.5f), TextAlignmentOptions.Center);
-                Clicks.Register(clearRt, () => VanillaClear(ui, slotIdx));
+                Clicks.Register(clearRt, () => VanillaClear(rowIndex, slotIdx));
                 ui.Clears[i] = clearGo;
-                clearGo.SetActive(data.Slots[i].MapId != 0);
+                clearGo.SetActive(mapIds[i] != 0);
             }
-
-            _vanillaRows.Add(ui);
         }
 
-        private void StartVanillaListen(VanillaRowUI ui, int slotIdx)
+        private void StartVanillaListen(int rowIndex, int slotIdx)
         {
+            if (rowIndex < 0 || rowIndex >= _vanillaRows.Count || rowIndex >= _vanillaRowData.Count) return;
+            var ui = _vanillaRows[rowIndex];
             if (_vListenSlot >= 0 || KeyEntry.AnyWaiting) return;
             _vListenRow = ui;
+            _vListenRowIndex = rowIndex;
             _vListenSlot = slotIdx;
             _vListenFrame = Time.frameCount;
             // _vListenSlot >= 0 now makes KeyEntry.AnyWaiting true, which blocks Esc-close
@@ -3452,10 +3531,12 @@ namespace POGMods.Config
         private void CancelVanillaListen()
         {
             if (_vListenSlot < 0) return;
+            int rowIndex = _vListenRowIndex;
             var row = _vListenRow;
             _vListenRow = null;
+            _vListenRowIndex = -1;
             _vListenSlot = -1;
-            if (row != null) RefreshVanillaRowUI(row);
+            if (row != null) RefreshVanillaRowUI(rowIndex);
         }
 
         // Per-frame while the panel is open: drives vanilla slot listening. Keyboard
@@ -3472,24 +3553,29 @@ namespace POGMods.Config
             // Swallow the click that started listening (it would bind Mouse0 instantly).
             if (Time.frameCount == _vListenFrame) return;
 
-            var row = _vListenRow;
+            int rowIndex = _vListenRowIndex;
+            if (rowIndex < 0 || rowIndex >= _vanillaRowData.Count) return;
+            var row = _vanillaRowData[rowIndex];
             int slotIdx = _vListenSlot;
             var kc = KeyCapture.PollDown(k => slotIdx < 2 ? !KeyCapture.IsMouse(k) : KeyCapture.IsMouse(k));
             if (kc == KeyCode.None) return;
 
-            bool verified = VanillaBinds.TryWrite(row.Data, slotIdx, kc);
+            bool verified = VanillaBinds.TryWrite(row, slotIdx, kc);
             _vListenRow = null;
+            _vListenRowIndex = -1;
             _vListenSlot = -1;
-            RefreshVanillaRowUI(row);
+            RefreshVanillaRowUI(rowIndex);
             if (!verified)
-                MelonLogger.Warning($"[POGConfig] Vanilla rebind '{row.Data.Action}' → {kc} not confirmed; showing actual state.");
+                MelonLogger.Warning($"[POGConfig] Vanilla rebind '{row.Action}' → {kc} not confirmed; showing actual state.");
         }
 
-        private void VanillaClear(VanillaRowUI ui, int slotIdx)
+        private void VanillaClear(int rowIndex, int slotIdx)
         {
+            if (rowIndex < 0 || rowIndex >= _vanillaRows.Count || rowIndex >= _vanillaRowData.Count) return;
+            var row = _vanillaRowData[rowIndex];
             if (_vListenSlot >= 0) CancelVanillaListen();
-            VanillaBinds.TryClear(ui.Data, slotIdx);
-            RefreshVanillaRowUI(ui);
+            VanillaBinds.TryClear(row, slotIdx);
+            RefreshVanillaRowUI(rowIndex);
         }
 
         private void RestoreVanillaDefaults()
@@ -3499,11 +3585,14 @@ namespace POGMods.Config
                 RebuildContent(); // re-read all rows so the UI reflects the reset binds
         }
 
-        private static void RefreshVanillaRowUI(VanillaRowUI ui)
+        private void RefreshVanillaRowUI(int rowIndex)
         {
+            if (rowIndex < 0 || rowIndex >= _vanillaRows.Count || rowIndex >= _vanillaRowData.Count) return;
+            var ui = _vanillaRows[rowIndex];
+            var row = _vanillaRowData[rowIndex];
             for (int i = 0; i < 3; i++)
             {
-                var s = ui.Data.Slots[i];
+                var s = row.Slots[i];
                 if (ui.Texts[i] != null) ui.Texts[i].text = s.Display;
                 if (ui.Bgs[i] != null) ui.Bgs[i].color = VNormalBg;
                 if (ui.Clears[i] != null) ui.Clears[i].SetActive(s.MapId != 0);
